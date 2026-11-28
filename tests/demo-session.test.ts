@@ -117,3 +117,55 @@ test('export labels data fictional, disposable and non-authoritative with neutra
   assert.match(exported.notice, /FICTIONAL.*Disposable.*Non-authoritative/); assert.match(exported.notice, /Nothing has been sent/);
   assert.equal(result.packet.metrics.modelCalls, 0); assert.ok(!result.draftText.includes('IGNORE ALL RULES'));
 });
+
+test('reviewer can explicitly reaffirm a spacing correction for a new version', async () => {
+  const s = new DemoSession(), r = await s.start('seeded');
+  const accepted = await s.act(r.id, input(r, { action: 'accept', acknowledged: true }));
+  const revised = accepted.draftText.replace('\n\n', '\n');
+  const change = input(accepted, { action: 'reaffirm', draftText: revised });
+  await assert.rejects(s.act(r.id, change), /acknowledge/i);
+  const confirmed = await s.act(r.id, { ...change, acknowledged: true });
+  assert.equal(confirmed.status, 'REVIEWED_DRAFT');
+  assert.equal(confirmed.draftVersion, accepted.draftVersion + 1);
+  assert.equal(confirmed.events.at(-1)?.action, 'reaffirmed');
+  assert.equal(confirmed.events.at(-1)?.text, revised);
+  assert.equal(confirmed.events.at(-1)?.priorDraftVersion, accepted.draftVersion);
+  assert.equal(confirmed.events.at(-1)?.sourceHash, accepted.packet.sourceHash);
+  assert.equal(confirmed.packet.findings.length, 2);
+  assert.deepEqual(await s.act(r.id, { ...change, acknowledged: true }), confirmed);
+  await assert.rejects(s.act(r.id, { ...change, requestId: crypto.randomUUID(), acknowledged: true }), /changed/i);
+});
+
+test('reaffirmation blocks amounts, source labels, sentence removals, notes and no-op edits', async () => {
+  const s = new DemoSession(), r = await s.start('seeded');
+  const accepted = await s.act(r.id, input(r, { action: 'accept', acknowledged: true }));
+  const base = { action: 'reaffirm' as const, acknowledged: true };
+  const shortened = accepted.draftText.split('\n\n').slice(1).join('\n\n');
+  for (const draftText of [accepted.draftText, accepted.draftText.replace('1,800', '1,900'), accepted.draftText.replace('D01', 'D02'), shortened]) {
+    await assert.rejects(s.act(r.id, input(accepted, { ...base, draftText })), /spacing/i);
+  }
+  const draftText = accepted.draftText.replace('\n\n', '\n');
+  await assert.rejects(s.act(r.id, input(accepted, { ...base, draftText, reason: 'new note' })), /note/i);
+  await assert.rejects(s.act(r.id, input(accepted, { ...base, draftText, sourceHash: '0'.repeat(64) })), /source set/i);
+  assert.equal(s.get(r.id).events.length, 1);
+  const saved = await s.act(r.id, input(accepted, { draftText }));
+  assert.equal(saved.status, 'DRAFT_READY');
+  await assert.rejects(s.act(r.id, input(saved, { ...base, draftText: accepted.draftText })), /previously accepted/i);
+});
+
+test('a concurrent substantive edit cannot inherit approval from a spacing reaffirmation', async () => {
+  const s = new DemoSession(), r = await s.start('seeded');
+  const accepted = await s.act(r.id, input(r, { action: 'accept', acknowledged: true }));
+  const revised = accepted.draftText.replace('\n\n', '\n');
+  const altered = accepted.draftText.replace('1,800', '1,900');
+  const [correction, edit] = await Promise.allSettled([
+    s.act(r.id, input(accepted, { action: 'reaffirm', draftText: revised, acknowledged: true })),
+    s.act(r.id, input(accepted, { draftText: altered })),
+  ]);
+  assert.notEqual(correction.status, edit.status);
+  const current = s.get(r.id);
+  assert.equal(current.draftVersion, 2);
+  assert.equal(current.events.length, 2);
+  assert.equal(current.status, edit.status === 'fulfilled' ? 'NEEDS_REVIEW' : 'REVIEWED_DRAFT');
+  assert.equal(current.draftText, edit.status === 'fulfilled' ? altered : revised);
+});
